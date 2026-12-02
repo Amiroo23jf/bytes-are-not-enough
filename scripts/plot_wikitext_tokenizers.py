@@ -12,6 +12,8 @@ Usage
   python scripts/plot_wikitext_tokenizers.py           # PDF (default)
   python scripts/plot_wikitext_tokenizers.py --png     # PNG at 300 DPI
   python scripts/plot_wikitext_tokenizers.py --both    # PDF + PNG
+  python scripts/plot_wikitext_tokenizers.py --zoom    # also emit zoomed-in
+                                                        # cdf_scaled_zoom_W{w}
 """
 
 import os
@@ -61,6 +63,26 @@ TOK_LABEL = {
 
 HALF_COL_W = 4.875
 HALF_COL_H = 3.3
+
+# ---------------------------------------------------------------------------
+# Tunable knobs for the "zoomed" scaled-CDF plot (cdf_scaled_zoom_W{w})
+# ---------------------------------------------------------------------------
+
+# Scaled-value (cdf * log2(vocab_size)/ratio) threshold used to pick x_max:
+# x_max is set to the point by which a majority of curves have crossed this.
+ZOOM_SCALED_THRESHOLD = 0.5
+
+# y-value for the extra horizontal dashed reference line on the zoomed plot.
+# Purely visual/exploratory -- tweak and re-run to see how it lines up.
+ZOOM_HLINE_Y = 0.05
+
+# Hard cap on the zoomed plot's y-axis upper bound -- even if the visible
+# data within [x_min, x_max] rises above this, the view is clipped here.
+ZOOM_Y_MAX = 0.2
+
+# Figure size for the zoomed plot only (wider/flatter than the other plots).
+ZOOM_FIG_W = 4.875
+ZOOM_FIG_H = ZOOM_FIG_W / 1.85
 
 plt.rcParams.update({
     "font.family":       "serif",
@@ -217,6 +239,130 @@ def plot_scaled_cdf_for_W(W, tok_data, fmt):
 
 
 # ---------------------------------------------------------------------------
+# Plot — zoomed scaled CDF per W: same quantity as plot_scaled_cdf_for_W,
+# but cropped to the early/rising region instead of the full range out to
+# saturation, with the y-axis rescaled to match and a different y-label.
+# ---------------------------------------------------------------------------
+
+def _crossing_x(ws, scaled, threshold):
+    """Smallest w_s (linearly interpolated) at which `scaled` first exceeds
+    `threshold`. Assumes `scaled` is non-decreasing in `ws`."""
+    idx = int(np.searchsorted(scaled, threshold, side="left"))
+    if idx <= 0:
+        return float(ws[0])
+    if idx >= len(ws):
+        return float(ws[-1])
+    x0, x1 = ws[idx - 1], ws[idx]
+    y0, y1 = scaled[idx - 1], scaled[idx]
+    if y1 == y0:
+        return float(x1)
+    frac = (threshold - y0) / (y1 - y0)
+    return float(x0 + frac * (x1 - x0))
+
+
+def plot_scaled_cdf_zoom_for_W(W, tok_data, fmt,
+                                scaled_threshold=ZOOM_SCALED_THRESHOLD):
+    names  = [n for n in TOK_ORDER if n in tok_data and n != "char"]
+    colors = _palette(len(names))
+
+    fig, ax = plt.subplots(figsize=(ZOOM_FIG_W, ZOOM_FIG_H))
+
+    curves = {}  # name -> (ws, scaled)
+    for name in names:
+        d = tok_data[name]
+        key_ws  = f"ws_W{W}"
+        key_cdf = f"cdf_W{W}"
+        if key_ws not in d.files or key_cdf not in d.files:
+            continue
+        ws    = d[key_ws].astype(np.float64)
+        cdf   = d[key_cdf].astype(np.float64)
+        scale = np.log2(float(d["vocab_size"])) / float(d["ratio"])
+
+        if len(ws) == 1:
+            ws_full     = np.array([0.0, ws[0], ws[0]])
+            scaled_full = np.array([0.0, 0.0, 1.0]) * scale
+        else:
+            ws_full     = ws
+            scaled_full = cdf * scale
+        curves[name] = (ws_full, scaled_full)
+
+    # x-axis range: same left edge as the full scaled plot (just before W).
+    # The right edge is set to where a majority of curves have crossed
+    # `scaled_threshold`, instead of extending out to full saturation.
+    x_min = max(1, W * 0.7)
+
+    crossings = [
+        _crossing_x(ws, scaled, scaled_threshold)
+        for ws, scaled in curves.values()
+        if len(ws) > 0
+    ]
+    x_max = None
+    if crossings:
+        crossings.sort()
+        x_max = crossings[len(crossings) // 2] * 1.05
+    if x_max is None or x_max <= x_min:
+        # Fallback: behave like the full-range scaled plot.
+        x_max = max(float(ws[-1]) for ws, _ in curves.values()) * 1.05
+
+    # y-axis range: rescale to only the data visible within [x_min, x_max].
+    y_min, y_max = None, None
+    for ws, scaled in curves.values():
+        mask = (ws >= x_min) & (ws <= x_max)
+        if not np.any(mask):
+            continue
+        lo, hi = float(scaled[mask].min()), float(scaled[mask].max())
+        y_min = lo if y_min is None else min(y_min, lo)
+        y_max = hi if y_max is None else max(y_max, hi)
+
+    for color, name in zip(colors, names):
+        if name not in curves:
+            continue
+        ws, scaled = curves[name]
+        label = TOK_LABEL.get(name, name)
+        if len(ws) == 3 and ws[0] == 0.0 and ws[1] == ws[2]:
+            # Delta-distribution step (mirrors the full scaled plot).
+            ax.plot(ws, scaled, color=color, label=label,
+                    linewidth=1.8, zorder=3)
+        else:
+            ax.plot(ws, scaled, color=color, label=label)
+
+    ax.set_xlim(x_min, x_max)
+    if y_min is not None and y_max is not None:
+        # Pad relative to the capped (visible) range, not the raw data
+        # range, so lowering ZOOM_Y_MAX doesn't blow out the padding.
+        y_max_eff = min(y_max, ZOOM_Y_MAX)
+        pad = 0.05 * (y_max_eff - y_min) if y_max_eff > y_min else 0.05
+        y_lo = y_min - pad
+        y_hi = min(y_max_eff + pad, ZOOM_Y_MAX)
+        ax.set_ylim(y_lo, y_hi)
+
+    ax.axvline(W, color="black", linewidth=0.9, linestyle="--")
+    ax.text(W * 1.02, 0.04, f"$w={W}$",
+            ha="left", va="bottom", fontsize=6.5,
+            transform=ax.get_xaxis_transform(),
+            bbox=dict(boxstyle="square,pad=0.15", fc="white", ec="none", alpha=0.75))
+
+    ax.axhline(ZOOM_HLINE_Y, color="black", linewidth=0.9, linestyle="--")
+    ax.text(0.02, ZOOM_HLINE_Y, rf"$\delta={ZOOM_HLINE_Y:g}$",
+            ha="left", va="bottom", fontsize=6.5,
+            transform=ax.get_yaxis_transform(),
+            bbox=dict(boxstyle="square,pad=0.15", fc="white", ec="none", alpha=0.75))
+
+    ax.set_xlabel("Span $w_s$ (characters)")
+    ax.set_ylabel(
+        r"$\varepsilon \cdot R_z \cdot \log_2 |Y|$",
+        labelpad=6,
+    )
+    ax.xaxis.set_major_formatter(mticker.FuncFormatter(_si))
+    ax.grid(linewidth=0.4, alpha=0.4)
+    ax.legend(loc="upper left", framealpha=0.85, edgecolor="none",
+              handlelength=1.4)
+
+    fig.tight_layout(pad=0.4)
+    _save(fig, os.path.join(FIG_DIR, f"cdf_scaled_zoom_W{W}.{fmt}"), fmt)
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -225,6 +371,7 @@ def main():
         sys.exit(f"Results not found: {RESULTS_DIR}\nRun the experiment first.")
 
     both = "--both" in sys.argv
+    zoom = "--zoom" in sys.argv
     fmt  = "png" if "--png" in sys.argv else "pdf"
     fmts = ["pdf", "png"] if both else [fmt]
 
@@ -244,6 +391,9 @@ def main():
             plot_cdf_for_W(W, tok_data, fmt)
             print(f"  Generating cdf_scaled_W{W} ...")
             plot_scaled_cdf_for_W(W, tok_data, fmt)
+            if zoom:
+                print(f"  Generating cdf_scaled_zoom_W{W} ...")
+                plot_scaled_cdf_zoom_for_W(W, tok_data, fmt)
 
     print("Done.")
 
